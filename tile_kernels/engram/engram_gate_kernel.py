@@ -467,7 +467,7 @@ def get_engram_gate_bwd_kernel(
     return engram_gate_bwd_kernel
 
 
-def engram_gate_fwd(
+def _engram_gate_fwd_tilelang(
     hidden_states: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -476,22 +476,7 @@ def engram_gate_fwd(
     clamp_value: float,
     save_for_backward: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-    """Engram gate forward pass.
-
-    Args:
-        hidden_states: Input of shape (num_tokens, hc_mult, hidden_size), bfloat16.
-        k: Key embeddings of shape (num_tokens, hc_mult, hidden_size), bfloat16.
-        v: Value embeddings of shape (num_tokens, hidden_size), bfloat16.
-        weight_fused: Fused RMSNorm weight (weight_hidden * weight_embed), shape (hc_mult, hidden_size), float32.
-        eps: Epsilon for RMSNorm numerical stability.
-        clamp_value: Clamp threshold for signed-sqrt gate activation.
-        save_for_backward: If True, saves dot/gate_score/rstd_x/rstd_k for backward. If False,
-            returns None for those intermediates (inference mode).
-
-    Returns:
-        tuple: (output, dot, gate_score, rstd_x, rstd_k). When save_for_backward=False,
-            dot/gate_score/rstd_x/rstd_k are None.
-    """
+    """TileLang implementation of engram_gate forward."""
     num_tokens, hc_mult, hidden_size = hidden_states.shape
     scalar = hidden_size**-0.5
     assert k.stride(-1) == 1
@@ -517,7 +502,119 @@ def engram_gate_fwd(
     return output, dot, gate_score, rstd_x, rstd_k
 
 
-def engram_gate_bwd(
+# ---------------------------------------------------------------------------
+# CUDA extension for the forward pass (JIT-compiled, optional)
+# ---------------------------------------------------------------------------
+
+_cuda_module = None
+
+
+def _load_cuda_module():
+    """JIT-compile and load the gate_fwd CUDA extension.
+
+    Compiled as a separate extension `_cuda_engram_gate_fwd` so it does not
+    interfere with the fused_weight / hash / grad_w_reduce extensions.
+    """
+    global _cuda_module
+    if _cuda_module is not None:
+        return _cuda_module if _cuda_module is not False else None
+
+    try:
+        import torch.utils.cpp_extension as ext
+
+        csrc_dir = os.path.join(os.path.dirname(__file__), '..', '..', 'csrc', 'engram')
+        csrc_dir = os.path.abspath(csrc_dir)
+
+        sources = [
+            os.path.join(csrc_dir, 'gate_fwd.cu'),
+            os.path.join(csrc_dir, 'bindings.cpp'),
+        ]
+        for s in sources:
+            if not os.path.isfile(s):
+                raise FileNotFoundError(f'Missing source: {s}')
+
+        cflags = ['-DTK_DISABLE_FUSED_WEIGHT', '-DTK_ENABLE_GATE_FWD']
+
+        # NOTE: do NOT pass --use_fast_math; gate forward needs precise expf
+        # and rsqrtf to match the PyTorch reference within calc_diff < 2e-10.
+        _cuda_module = ext.load(
+            name='_cuda_engram_gate_fwd',
+            sources=sources,
+            extra_cflags=cflags,
+            extra_cuda_cflags=['-O3'] + cflags,
+            verbose=False,
+        )
+        return _cuda_module
+    except Exception as e:
+        _cuda_module = False
+        if int(os.getenv('TK_CUDA_DEBUG', 0)):
+            import sys
+            print(f'[TileKernels] CUDA extension for engram_gate_fwd not loaded: {e}', file=sys.stderr)
+        return None
+
+
+def _engram_gate_fwd_cuda(
+    hidden_states: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    weight_fused: torch.Tensor,
+    eps: float,
+    clamp_value: float,
+    save_for_backward: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """CUDA implementation of engram_gate forward via JIT-compiled extension."""
+    mod = _load_cuda_module()
+    if mod is None:
+        raise RuntimeError('CUDA extension is not available')
+    return tuple(mod.engram_gate_fwd(
+        hidden_states, k, v, weight_fused,
+        float(eps), float(clamp_value), bool(save_for_backward),
+    ))
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def engram_gate_fwd(
+    hidden_states: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    weight_fused: torch.Tensor,
+    eps: float,
+    clamp_value: float,
+    save_for_backward: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Engram gate forward pass.
+
+    Uses the CUDA extension if available; otherwise falls back to TileLang.
+
+    Args:
+        hidden_states: Input of shape (num_tokens, hc_mult, hidden_size), bfloat16.
+        k: Key embeddings of shape (num_tokens, hc_mult, hidden_size), bfloat16.
+        v: Value embeddings of shape (num_tokens, hidden_size), bfloat16.
+        weight_fused: Fused RMSNorm weight (weight_hidden * weight_embed), shape (hc_mult, hidden_size), float32.
+        eps: Epsilon for RMSNorm numerical stability.
+        clamp_value: Clamp threshold for signed-sqrt gate activation.
+        save_for_backward: If True, saves dot/gate_score/rstd_x/rstd_k for backward. If False,
+            returns None for those intermediates (inference mode).
+
+    Returns:
+        tuple: (output, dot, gate_score, rstd_x, rstd_k). When save_for_backward=False,
+            dot/gate_score/rstd_x/rstd_k are None.
+    """
+    if _load_cuda_module() is not None:
+        return _engram_gate_fwd_cuda(
+            hidden_states, k, v, weight_fused, eps, clamp_value, save_for_backward,
+        )
+
+    return _engram_gate_fwd_tilelang(
+        hidden_states, k, v, weight_fused, eps, clamp_value, save_for_backward,
+    )
+
+
+def _engram_gate_bwd_tilelang(
     grad_out: torch.Tensor,
     hidden_states: torch.Tensor,
     k: torch.Tensor,
@@ -529,24 +626,7 @@ def engram_gate_bwd(
     rstd_k: torch.Tensor,
     clamp_value: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Engram gate backward: computes grad_hidden_states, grad_k, grad_v, grad_w_partial.
-
-    Args:
-        grad_out: Gradient of output, shape (num_tokens, hc_mult, hidden_size), bfloat16.
-        hidden_states: Original input from forward, shape (num_tokens, hc_mult, hidden_size), bfloat16.
-        k: Original key embeddings from forward, shape (num_tokens, hc_mult, hidden_size), bfloat16.
-        v: Original value embeddings from forward, shape (num_tokens, hidden_size), bfloat16.
-        weight_fused: Fused RMSNorm weight (weight_hidden * weight_embed), shape (hc_mult, hidden_size), float32.
-        dot: Saved scaled dot product from forward, shape (num_tokens, hc_mult), float32.
-        gate_score: Saved gate scores from forward, shape (num_tokens, hc_mult), float32.
-        rstd_x: Saved reciprocal std of x from forward, shape (num_tokens, hc_mult), float32.
-        rstd_k: Saved reciprocal std of k from forward, shape (num_tokens, hc_mult), float32.
-        clamp_value: Clamp threshold for signed-sqrt gate activation.
-
-    Returns:
-        tuple: (grad_hidden_states, grad_k, grad_v, grad_w_partial) where grad_w_partial
-            has shape (num_persistent_blocks, hc_mult, hidden_size) and needs further reduction.
-    """
+    """TileLang implementation of engram_gate backward."""
     num_tokens, hc_mult, hidden_size = hidden_states.shape
     scalar = hidden_size**-0.5
     assert k.stride(-1) == 1
@@ -568,3 +648,122 @@ def engram_gate_bwd(
            grad_hidden_states, grad_k, grad_v, grad_w_partial)
 
     return grad_hidden_states, grad_k, grad_v, grad_w_partial
+
+
+# ---------------------------------------------------------------------------
+# CUDA extension for the backward pass (JIT-compiled, optional)
+# ---------------------------------------------------------------------------
+
+_cuda_bwd_module = None
+
+
+def _load_cuda_bwd_module():
+    """JIT-compile and load the gate_bwd CUDA extension.
+
+    Compiled as a separate extension `_cuda_engram_gate_bwd`, isolated from
+    the fused_weight / hash / grad_w_reduce / gate_fwd extensions.
+    """
+    global _cuda_bwd_module
+    if _cuda_bwd_module is not None:
+        return _cuda_bwd_module if _cuda_bwd_module is not False else None
+
+    try:
+        import torch.utils.cpp_extension as ext
+
+        csrc_dir = os.path.join(os.path.dirname(__file__), '..', '..', 'csrc', 'engram')
+        csrc_dir = os.path.abspath(csrc_dir)
+
+        sources = [
+            os.path.join(csrc_dir, 'gate_bwd.cu'),
+            os.path.join(csrc_dir, 'bindings.cpp'),
+        ]
+        for s in sources:
+            if not os.path.isfile(s):
+                raise FileNotFoundError(f'Missing source: {s}')
+
+        cflags = ['-DTK_DISABLE_FUSED_WEIGHT', '-DTK_ENABLE_GATE_BWD']
+
+        # NOTE: no --use_fast_math; expf/rsqrtf precision needed to match
+        # autograd reference within calc_diff < 1e-8.
+        _cuda_bwd_module = ext.load(
+            name='_cuda_engram_gate_bwd',
+            sources=sources,
+            extra_cflags=cflags,
+            extra_cuda_cflags=['-O3'] + cflags,
+            verbose=False,
+        )
+        return _cuda_bwd_module
+    except Exception as e:
+        _cuda_bwd_module = False
+        if int(os.getenv('TK_CUDA_DEBUG', 0)):
+            import sys
+            print(f'[TileKernels] CUDA extension for engram_gate_bwd not loaded: {e}', file=sys.stderr)
+        return None
+
+
+def _engram_gate_bwd_cuda(
+    grad_out: torch.Tensor,
+    hidden_states: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    weight_fused: torch.Tensor,
+    dot: torch.Tensor,
+    gate_score: torch.Tensor,
+    rstd_x: torch.Tensor,
+    rstd_k: torch.Tensor,
+    clamp_value: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """CUDA implementation of engram_gate backward via JIT-compiled extension."""
+    mod = _load_cuda_bwd_module()
+    if mod is None:
+        raise RuntimeError('CUDA extension is not available')
+    num_persistent_blocks = get_num_sms()
+    return tuple(mod.engram_gate_bwd(
+        grad_out, hidden_states, k, v, weight_fused,
+        dot, gate_score, rstd_x, rstd_k,
+        float(clamp_value), int(num_persistent_blocks),
+    ))
+
+
+def engram_gate_bwd(
+    grad_out: torch.Tensor,
+    hidden_states: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    weight_fused: torch.Tensor,
+    dot: torch.Tensor,
+    gate_score: torch.Tensor,
+    rstd_x: torch.Tensor,
+    rstd_k: torch.Tensor,
+    clamp_value: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Engram gate backward: computes grad_hidden_states, grad_k, grad_v, grad_w_partial.
+
+    Uses the CUDA extension if available; otherwise falls back to TileLang.
+
+    Args:
+        grad_out: Gradient of output, shape (num_tokens, hc_mult, hidden_size), bfloat16.
+        hidden_states: Original input from forward, shape (num_tokens, hc_mult, hidden_size), bfloat16.
+        k: Original key embeddings from forward, shape (num_tokens, hc_mult, hidden_size), bfloat16.
+        v: Original value embeddings from forward, shape (num_tokens, hidden_size), bfloat16.
+        weight_fused: Fused RMSNorm weight (weight_hidden * weight_embed), shape (hc_mult, hidden_size), float32.
+        dot: Saved raw_dot from forward (un-normalized), shape (num_tokens, hc_mult), float32.
+        gate_score: Saved gate scores from forward, shape (num_tokens, hc_mult), float32.
+        rstd_x: Saved reciprocal std of x from forward, shape (num_tokens, hc_mult), float32.
+        rstd_k: Saved reciprocal std of k from forward, shape (num_tokens, hc_mult), float32.
+        clamp_value: Clamp threshold for signed-sqrt gate activation.
+
+    Returns:
+        tuple: (grad_hidden_states, grad_k, grad_v, grad_w_partial) where grad_w_partial
+            has shape (num_persistent_blocks, hc_mult, hidden_size) and needs further reduction.
+    """
+    if _load_cuda_bwd_module() is not None:
+        return _engram_gate_bwd_cuda(
+            grad_out, hidden_states, k, v, weight_fused,
+            dot, gate_score, rstd_x, rstd_k, clamp_value,
+        )
+
+    return _engram_gate_bwd_tilelang(
+        grad_out, hidden_states, k, v, weight_fused,
+        dot, gate_score, rstd_x, rstd_k, clamp_value,
+    )

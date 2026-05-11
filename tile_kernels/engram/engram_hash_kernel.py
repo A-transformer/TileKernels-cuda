@@ -5,6 +5,10 @@ import tilelang
 from tilelang import language as T
 
 
+# ---------------------------------------------------------------------------
+# TileLang kernel (original implementation, always available)
+# ---------------------------------------------------------------------------
+
 @tilelang.jit(
     pass_configs={
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
@@ -62,25 +66,13 @@ def get_engram_hash_kernel(
     return engram_hash_kernel
 
 
-def engram_hash(
+def _engram_hash_tilelang(
     ngram_token_ids: torch.Tensor,
     multipliers: torch.Tensor,
     vocab_sizes: torch.Tensor,
     offsets: torch.Tensor,
 ) -> torch.Tensor:
-    """Compute n-gram hash embedding indices.
-
-    Args:
-        ngram_token_ids: N-gram token IDs, shape (num_tokens, max_ngram_size), int32.
-        multipliers: Per-layer hash multipliers, shape (num_ngram_layers, max_ngram_size), int64.
-        vocab_sizes: Per-layer embedding table sizes,
-            shape (num_ngram_layers, max_ngram_size - 1, num_embed_table_per_ngram), int32.
-        offsets: Per-layer embedding table offsets,
-            shape (num_ngram_layers, (max_ngram_size - 1) * num_embed_table_per_ngram), int32.
-
-    Returns:
-        Embedding indices, shape (num_ngram_layers, num_tokens, (max_ngram_size - 1) * num_embed_table_per_ngram), int32.
-    """
+    """TileLang implementation."""
     num_tokens, max_ngram_size = ngram_token_ids.shape
     num_ngram_layers, _, num_embed_table_per_ngram = vocab_sizes.shape
     num_out_cols = (max_ngram_size - 1) * num_embed_table_per_ngram
@@ -95,3 +87,100 @@ def engram_hash(
         kernel(ngram_token_ids, multipliers, vocab_sizes, offsets, output)
 
     return output
+
+
+# ---------------------------------------------------------------------------
+# CUDA extension (JIT-compiled, optional)
+# ---------------------------------------------------------------------------
+
+_cuda_module = None
+
+
+def _load_cuda_module():
+    """Attempt to JIT-compile and load the engram_hash CUDA extension.
+
+    The hash extension is compiled into its own module (`_cuda_engram_hash`),
+    separate from the fused_weight extension, so that we can build hash.cu
+    in isolation without disturbing the fused_weight build.
+    """
+    global _cuda_module
+    if _cuda_module is not None:
+        return _cuda_module if _cuda_module is not False else None
+
+    try:
+        import torch.utils.cpp_extension as ext
+
+        csrc_dir = os.path.join(os.path.dirname(__file__), '..', '..', 'csrc', 'engram')
+        csrc_dir = os.path.abspath(csrc_dir)
+
+        sources = [
+            os.path.join(csrc_dir, 'hash.cu'),
+            os.path.join(csrc_dir, 'bindings.cpp'),
+        ]
+        for s in sources:
+            if not os.path.isfile(s):
+                raise FileNotFoundError(f'Missing source: {s}')
+
+        cflags = ['-DTK_DISABLE_FUSED_WEIGHT', '-DTK_ENABLE_ENGRAM_HASH']
+
+        _cuda_module = ext.load(
+            name='_cuda_engram_hash',
+            sources=sources,
+            extra_cflags=cflags,
+            extra_cuda_cflags=['-O3'] + cflags,
+            verbose=False,
+        )
+        return _cuda_module
+    except Exception as e:
+        _cuda_module = False
+        if int(os.getenv('TK_CUDA_DEBUG', 0)):
+            import sys
+            print(f'[TileKernels] CUDA extension for engram_hash not loaded: {e}', file=sys.stderr)
+        return None
+
+
+def _engram_hash_cuda(
+    ngram_token_ids: torch.Tensor,
+    multipliers: torch.Tensor,
+    vocab_sizes: torch.Tensor,
+    offsets: torch.Tensor,
+) -> torch.Tensor:
+    """CUDA implementation via JIT-compiled extension."""
+    mod = _load_cuda_module()
+    if mod is None:
+        raise RuntimeError('CUDA extension is not available')
+    return mod.engram_hash(ngram_token_ids, multipliers, vocab_sizes, offsets)
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def engram_hash(
+    ngram_token_ids: torch.Tensor,
+    multipliers: torch.Tensor,
+    vocab_sizes: torch.Tensor,
+    offsets: torch.Tensor,
+) -> torch.Tensor:
+    """Compute n-gram hash embedding indices.
+
+    Uses the CUDA extension if available; otherwise falls back to TileLang.
+
+    Args:
+        ngram_token_ids: N-gram token IDs, shape (num_tokens, max_ngram_size), int32.
+        multipliers: Per-layer hash multipliers, shape (num_ngram_layers, max_ngram_size), int64.
+        vocab_sizes: Per-layer embedding table sizes,
+            shape (num_ngram_layers, max_ngram_size - 1, num_embed_table_per_ngram), int32.
+        offsets: Per-layer embedding table offsets,
+            shape (num_ngram_layers, (max_ngram_size - 1) * num_embed_table_per_ngram), int32.
+
+    Returns:
+        Embedding indices, shape (num_ngram_layers, num_tokens, (max_ngram_size - 1) * num_embed_table_per_ngram), int32.
+    """
+    # Prefer CUDA extension if available
+    if _load_cuda_module() is not None:
+        return _engram_hash_cuda(ngram_token_ids, multipliers, vocab_sizes, offsets)
+
+    # Fall back to TileLang
+    return _engram_hash_tilelang(ngram_token_ids, multipliers, vocab_sizes, offsets)
