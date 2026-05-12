@@ -429,20 +429,38 @@ def benchmark_record(request):
 def benchmark_timer():
     """Return a callable that measures kernel execution time in microseconds.
 
-    Wraps ``tilelang.profiler.bench.do_bench`` with CUPTI backend by default.
-    Keyword arguments are forwarded to ``do_bench``, allowing per-test
-    overrides (e.g. ``benchmark_timer(fn, rep=30)``).
+    Wraps ``tilelang.profiler.bench.do_bench`` with CUPTI backend if available.
+    Falls back to ``torch.cuda.Event``-based timing when tilelang is not installed.
 
     Returns:
         A callable ``(fn, **overrides) -> float`` returning time in
         microseconds.
     """
-    from tilelang.profiler.bench import do_bench
+    try:
+        from tilelang.profiler.bench import do_bench  # type: ignore[import-not-found]
 
-    def _timer(fn, **overrides):
-        kwargs = dict(backend='cupti', warmup=0, rep=30)
-        kwargs.update(overrides)
-        return do_bench(fn, **kwargs) * 1e3  # ms → us
+        def _timer(fn, **overrides):
+            kwargs = dict(backend='cupti', warmup=0, rep=30)
+            kwargs.update(overrides)
+            return do_bench(fn, **kwargs) * 1e3  # ms → us
+
+    except ImportError:
+        # Fallback: torch.cuda.Event-based timing
+        def _timer(fn, **overrides):
+            rep = overrides.pop('rep', 30)
+            warmup = overrides.pop('warmup', 0)
+            # Warmup
+            for _ in range(warmup):
+                fn()
+            torch.cuda.synchronize()
+            start_event = torch.cuda.Event(enable_timing=True)
+            end_event = torch.cuda.Event(enable_timing=True)
+            start_event.record()
+            for _ in range(rep):
+                fn()
+            end_event.record()
+            torch.cuda.synchronize()
+            return start_event.elapsed_time(end_event) * 1e3 / rep  # ms → us → mean us
 
     return _timer
 

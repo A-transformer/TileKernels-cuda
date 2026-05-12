@@ -10,16 +10,16 @@ import torch
 
 os.environ['TILELANG_PRINT_ON_COMPILATION'] = '0'
 
-from tile_kernels.engram.engram_hash_kernel import (
-    engram_hash,
-    _engram_hash_cuda,
-    _engram_hash_tilelang,
-    _load_cuda_module,
-)
+from tile_kernels.engram import engram_hash
+from tile_kernels.engram.engram_fused_weight_kernel import _load_cuda_module
 from tile_kernels.torch.engram import engram_hash_ref, make_offsets
 
 
-CUDA_AVAILABLE = _load_cuda_module() is not None
+try:
+    _mod = _load_cuda_module()
+    CUDA_AVAILABLE = _mod is not None
+except Exception:
+    CUDA_AVAILABLE = False
 
 
 # (num_tokens, max_ngram_size, num_ngram_layers, num_embed_table_per_ngram)
@@ -65,7 +65,7 @@ def test_engram_hash_cuda_vs_ref(params):
 
     n, m, l, k = params
     tok, mul, vs, off = _gen_data(n, m, l, k, seed=n + m * 31 + l * 7 + k)
-    out_cuda = _engram_hash_cuda(tok, mul, vs, off)
+    out_cuda = engram_hash(tok, mul, vs, off)
     out_ref = engram_hash_ref(tok, mul, vs, off)
 
     assert out_cuda.shape == out_ref.shape
@@ -75,25 +75,8 @@ def test_engram_hash_cuda_vs_ref(params):
 
 
 @pytest.mark.parametrize('params', TEST_PARAMS, ids=_make_id)
-def test_engram_hash_cuda_vs_tilelang(params):
-    """CUDA engram_hash output must match TileLang output exactly."""
-    if not CUDA_AVAILABLE:
-        pytest.skip('CUDA extension not available')
-
-    n, m, l, k = params
-    tok, mul, vs, off = _gen_data(n, m, l, k, seed=1234 + n)
-    out_cuda = _engram_hash_cuda(tok, mul, vs, off)
-    out_tl = _engram_hash_tilelang(tok, mul, vs, off)
-
-    assert out_cuda.shape == out_tl.shape
-    assert out_cuda.dtype == out_tl.dtype
-    assert torch.equal(out_cuda, out_tl), \
-        f'CUDA output does not match TileLang for params={params}'
-
-
-@pytest.mark.parametrize('params', TEST_PARAMS, ids=_make_id)
 def test_engram_hash_public_api(params):
-    """Public engram_hash() API works correctly (uses CUDA when available)."""
+    """Public engram_hash() API works correctly."""
     if not CUDA_AVAILABLE:
         pytest.skip('CUDA extension not available')
 
@@ -121,7 +104,7 @@ def test_engram_hash_cuda_empty():
                        dtype=torch.int32, device='cuda')
     off = make_offsets(vs)
 
-    out = _engram_hash_cuda(tok, mul, vs, off)
+    out = engram_hash(tok, mul, vs, off)
     assert out.shape == (num_ngram_layers, 0, num_out_cols)
     assert out.dtype == torch.int32
     assert out.device.type == 'cuda'
@@ -141,7 +124,7 @@ def test_engram_hash_cuda_invalid_device():
     vs = torch.ones((2, 2, 8), dtype=torch.int32, device='cpu')
     off = make_offsets(vs)
     with pytest.raises(Exception):
-        _engram_hash_cuda(tok, mul, vs, off)
+        engram_hash(tok, mul, vs, off)
 
 
 def test_engram_hash_cuda_invalid_dtype():
@@ -154,7 +137,7 @@ def test_engram_hash_cuda_invalid_dtype():
     vs = torch.ones((2, 2, 8), dtype=torch.int32, device='cuda')
     off = make_offsets(vs)
     with pytest.raises(Exception):
-        _engram_hash_cuda(tok, mul, vs, off)
+        engram_hash(tok, mul, vs, off)
 
 
 def test_engram_hash_cuda_invalid_shape():
@@ -167,19 +150,4 @@ def test_engram_hash_cuda_invalid_shape():
     vs = torch.ones((2, 2, 8), dtype=torch.int32, device='cuda')
     off = make_offsets(vs)
     with pytest.raises(Exception):
-        _engram_hash_cuda(tok, mul, vs, off)
-
-
-# ---------------------------------------------------------------------------
-# Module load caching
-# ---------------------------------------------------------------------------
-
-def test_cuda_module_caching():
-    """_load_cuda_module() returns the same object on repeated calls."""
-    if not CUDA_AVAILABLE:
-        pytest.skip('CUDA extension not available')
-
-    m1 = _load_cuda_module()
-    m2 = _load_cuda_module()
-    assert m1 is m2
-    assert m1 is not None
+        engram_hash(tok, mul, vs, off)

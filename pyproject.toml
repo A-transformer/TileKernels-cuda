@@ -8,7 +8,7 @@ version_file = "tile_kernels/_version.py"
 [project]
 name = "tile_kernels"
 dynamic = ["version"]
-description = "Tilelang-based kernels."
+description = "CUDA kernels for Engram gating — bf16 hybrid attention gate operators."
 readme = "README.md"
 license = "MIT"
 authors = [
@@ -22,7 +22,6 @@ authors = [
 ]
 dependencies = [
     "torch>=2.10",
-    "tilelang>=0.1.9"
 ]
 requires-python = ">=3.10"
 classifiers = [
