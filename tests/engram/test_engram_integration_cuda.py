@@ -144,7 +144,9 @@ def test_c_full_stack_e2e(shape):
         x_ref, k_ref, v_ref, wh_ref, we_ref,
         clamp_value=1e-6, eps=1e-6, save_for_backward=True,
     )
-    out_ref.backward(randn_like(out_ref))
+    # Use the SAME upstream gradient that drove the CUDA path so the two
+    # backward paths are computing dL/d(params) of the same scalar loss.
+    out_ref.backward(grad_out)
 
     diff_wh = calc_diff(grad_wh_cuda, wh_ref.grad)
     assert diff_wh < 1e-4, f'Full stack grad_wh mismatch: diff={diff_wh:.6e}'
@@ -169,8 +171,8 @@ def test_d_fused_weight_to_gate_fwd(shape):
     out, _, _, _, _ = engram_gate_fwd(
         x, kf, vf, wf, eps=1e-6, clamp_value=1e-6, save_for_backward=False)
 
-    # Reference forward
-    out_ref, _, _, _, _ = engram_gate_ref(
+    # Reference forward (save_for_backward=False returns the output tensor only)
+    out_ref = engram_gate_ref(
         x, kf, vf, wh, we, clamp_value=1e-6, eps=1e-6, save_for_backward=False)
 
     diff = calc_diff(out, out_ref)

@@ -46,11 +46,27 @@ def _load_cuda_module():
             if not os.path.isfile(s):
                 raise FileNotFoundError(f'Missing source: {s}')
 
+        # bindings.cpp registers each Python-callable wrapper behind
+        # `#ifdef TK_ENABLE_*` macros so callers can opt into a subset of the
+        # API. The unified `_cuda_engram` extension wants ALL of them; pass
+        # every enabling macro to the host/device compiler.
+        #
+        # NOTE: --use_fast_math must NOT be added. It rewrites `expf`, `sqrtf`,
+        # `rsqrtf`, etc. to lower-precision intrinsics, which breaks the gate
+        # forward (sigmoid / RMSNorm) and gate backward (signed-sqrt derivative)
+        # numerical contracts with the PyTorch reference.
+        enable_macros = [
+            '-DTK_ENABLE_ENGRAM_HASH',
+            '-DTK_ENABLE_GRAD_W_REDUCE',
+            '-DTK_ENABLE_GATE_FWD',
+            '-DTK_ENABLE_GATE_BWD',
+        ]
+
         _cuda_module = ext.load(
             name='_cuda_engram',
             sources=sources,
-            extra_cflags=[],
-            extra_cuda_cflags=['-O3', '--use_fast_math'],
+            extra_cflags=enable_macros,
+            extra_cuda_cflags=['-O3'] + enable_macros,
             verbose=bool(int(os.getenv('TK_CUDA_VERBOSE', 0))),
         )
         return _cuda_module
