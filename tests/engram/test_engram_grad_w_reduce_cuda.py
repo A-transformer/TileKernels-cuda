@@ -5,11 +5,9 @@ Verifies that the CUDA kernel produces output numerically identical (within
 fp32 reduction tolerance) to the inline PyTorch reference, and that it
 preserves in-place accumulation semantics.
 """
-import os
 import pytest
 import torch
 
-os.environ['TILELANG_PRINT_ON_COMPILATION'] = '0'
 
 from tile_kernels.engram.engram_grad_w_reduce_kernel import grad_w_reduce
 from tile_kernels.engram.engram_fused_weight_kernel import _load_cuda_module

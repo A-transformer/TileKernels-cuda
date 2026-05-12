@@ -8,11 +8,9 @@ Validates the contracts between the CUDA kernels:
   Test C: full CUDA gate stack (fwd -> bwd -> grad_w_reduce), end-to-end
   Test D: fused_weight CUDA -> gate_fwd CUDA consistency
 """
-import os
 import pytest
 import torch
 
-os.environ['TILELANG_PRINT_ON_COMPILATION'] = '0'
 
 from tile_kernels.engram import (
     fused_weight,

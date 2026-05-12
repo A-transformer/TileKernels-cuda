@@ -8,11 +8,9 @@ Verifies:
   - grad_v matches v_ref.grad
   - grad_w_partial.sum(0) recomposed to grad_wh / grad_we matches wh_ref.grad / we_ref.grad
 """
-import os
 import pytest
 import torch
 
-os.environ['TILELANG_PRINT_ON_COMPILATION'] = '0'
 
 from tile_kernels.engram.engram_gate_kernel import engram_gate_bwd
 from tile_kernels.engram.engram_fused_weight_kernel import _load_cuda_module

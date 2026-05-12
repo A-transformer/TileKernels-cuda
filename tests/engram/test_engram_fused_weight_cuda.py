@@ -4,11 +4,9 @@ Test the CUDA implementation of fused_weight.
 Verifies that the CUDA kernel produces identical results to the
 reference PyTorch implementation: weight_hidden.float() * weight_embed.float().
 """
-import os
 import pytest
 import torch
 
-os.environ['TILELANG_PRINT_ON_COMPILATION'] = '0'
 
 from tile_kernels.engram.engram_fused_weight_kernel import (
     fused_weight,

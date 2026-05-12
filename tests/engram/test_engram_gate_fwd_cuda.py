@@ -4,11 +4,9 @@ Test the CUDA implementation of engram_gate forward.
 Verifies that the CUDA kernel produces output numerically close to the
 PyTorch reference (`engram_gate_ref`).
 """
-import os
 import pytest
 import torch
 
-os.environ['TILELANG_PRINT_ON_COMPILATION'] = '0'
 
 from tile_kernels.engram.engram_gate_kernel import (
     engram_gate_fwd,

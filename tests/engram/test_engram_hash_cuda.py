@@ -4,11 +4,9 @@ Test the CUDA implementation of engram_hash.
 Verifies that the CUDA kernel produces output bitwise-identical to the
 PyTorch reference (`engram_hash_ref`).
 """
-import os
 import pytest
 import torch
 
-os.environ['TILELANG_PRINT_ON_COMPILATION'] = '0'
 
 from tile_kernels.engram import engram_hash
 from tile_kernels.engram.engram_fused_weight_kernel import _load_cuda_module
