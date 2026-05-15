@@ -10,7 +10,7 @@ name = "tile_kernels"
 dynamic = ["version"]
 description = "CUDA kernels for Engram gating — bf16 hybrid attention gate operators."
 readme = "README.md"
-license = "MIT"
+license = { file = "LICENSE" }
 authors = [
     { name = "Chenhao Xu", email = "xch@deepseek.com" },
     { name = "Xiangwen Wang", email = "xiangwen.wang@deepseek.com" },
@@ -21,7 +21,7 @@ authors = [
     { name = "Chenggang Zhao", email = "chenggangz@deepseek.com"}
 ]
 dependencies = [
-    "torch>=2.10",
+    "packaging",
 ]
 requires-python = ">=3.10"
 classifiers = [
@@ -35,7 +35,19 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-dev = ["setuptools", "wheel", "setuptools-scm>=8", "pytest", "pytest-xdist", "pytest-repeat"]
+torch = [
+    "torch>=2.10",
+]
+dev = [
+    "setuptools",
+    "wheel",
+    "setuptools-scm>=8",
+    "packaging",
+    "ninja",
+    "pytest",
+    "pytest-xdist",
+    "pytest-repeat",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]
